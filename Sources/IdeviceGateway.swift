@@ -1587,8 +1587,8 @@ internal final class IdeviceGateway {
             let imageType = dict["PersonalizedImageType"] as? String
             let diskType = dict["DiskImageType"] as? String
             
-            let mountPathMatches = mountPath == "/System/Developer"
-            let imageTypeMatches = imageType == "DeveloperDiskImage"
+            let mountPathMatches = mountPath == "/System/Developer" || mountPath == "/Developer"
+            let imageTypeMatches = imageType == "DeveloperDiskImage" || imageType == "Developer"
             let diskTypeMatches = (diskType == nil || diskType == "Personalized")
             
             if mountPathMatches && imageTypeMatches && diskTypeMatches {

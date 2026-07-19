@@ -188,7 +188,12 @@ actor NetworkIfaceScanner {
     func probableVPN() throws -> NetInfo? {
         try ensureReady()
         // TODO: @mahee96: we shouldn't return just the first coz user can have multiple uTUN lets revisit later to have a proper option
-        return interfacesCache.first { $0.name.hasPrefix("utun") }
+        // temporary solution, we choose the first interface that has 10.7.0.0. Let's see how SideStore team is going to fix this
+        if let ifc = interfacesCache.first(where: { $0.hostIP == "10.7.0.0" }) {
+            return ifc
+        } else {
+            return interfacesCache.first { $0.name.hasPrefix("utun") }
+        }
     }
 
     func probableLAN() throws -> NetInfo? {
