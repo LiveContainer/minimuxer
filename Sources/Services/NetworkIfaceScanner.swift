@@ -134,7 +134,11 @@ actor NetworkIfaceScanner {
     }
 
     var cachedOverridePeerIp: String? {
-        tunnelConfigCache?.getOverridePeerIp()
+        if let ip = tunnelConfigCache?.getOverridePeerIp(), ip != "" {
+            return ip
+        } else {
+            return nil
+        }
     }
 
     private init() {}
@@ -233,16 +237,6 @@ actor NetworkIfaceScanner {
     }
 
     func getPeer(for iface: NetInfo) -> String? {
-        if let autoPeerIp = iface.derivedPeer {
-            let reachable = Minimuxer.shared.testDeviceConnection(ifaddr: autoPeerIp)
-            if reachable {
-                debugLog("[minimuxer] [iface] auto-discovered peer reachable at: \(autoPeerIp)")
-                return autoPeerIp
-            } else {
-                debugLog("[minimuxer] [iface] auto-discovered peer NOT reachable at: \(autoPeerIp)")
-            }
-        }
-
         if let cachedPeerIp = cachedOverridePeerIp {
             let reachable = Minimuxer.shared.testDeviceConnection(ifaddr: cachedPeerIp)
             if reachable {
@@ -253,6 +247,17 @@ actor NetworkIfaceScanner {
                 return nil
             }
         }
+        
+        if let autoPeerIp = iface.derivedPeer {
+            let reachable = Minimuxer.shared.testDeviceConnection(ifaddr: autoPeerIp)
+            if reachable {
+                debugLog("[minimuxer] [iface] auto-discovered peer reachable at: \(autoPeerIp)")
+                return autoPeerIp
+            } else {
+                debugLog("[minimuxer] [iface] auto-discovered peer NOT reachable at: \(autoPeerIp)")
+            }
+        }
+
         debugLog("[minimuxer] [iface] no override peer configured and no reachable auto-discovered peer found")
         return nil
     }
