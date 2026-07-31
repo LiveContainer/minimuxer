@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import MinimuxerDomain
 
 public enum MinimuxerComponent: String {
     case heartbeat
@@ -45,6 +46,7 @@ public protocol MinimuxerAPI: AnyObject {
     func describeError(_ error: MinimuxerError) -> String
     func bindTunnelConfig(_ binding: TunnelConfigBinding) async
     func setLogging(_ enabled: Bool)
+    func revalidateConnectivitySessionAfterForeground() async
 
     func start(pairingFile: String, mountPath: String) async throws
     func stop() async throws

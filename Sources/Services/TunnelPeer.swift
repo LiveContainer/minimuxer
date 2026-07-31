@@ -33,6 +33,10 @@ actor TunnelPeer {
         verboseLog("[minimuxer] tunnel peer cleared -> nil")
     }
 
+    var currentIP: String? {
+        ipAddr
+    }
+
     var isInitialized: Bool {
         ipAddr != nil
     }

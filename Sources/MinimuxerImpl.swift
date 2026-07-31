@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import MinimuxerDomain
 
 private enum MinimuxerStatus{
     case started, inprogress, stopped
@@ -20,6 +21,10 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
+        }
+
+        var isStarted: Bool {
+            status == .started
         }
     }
     private let state = State()
@@ -166,7 +171,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     // NOTE: For now this wrapping is only required for IdeviceGateway apis that do device services like fetchUDID, install etc
     //
     @inline(__always)
-    private func matchingPriority<T: Sendable>(priority: TaskPriority = .medium, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
+    func matchingPriority<T: Sendable>(priority: TaskPriority = .medium, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
         try await Task.detached(priority: priority) {
             try await body()
         }.value
@@ -196,6 +201,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         self.isLoggingEnabled = enabled
         IdeviceGateway.shared.setLogging(enabled)
     }
+
+    func revalidateConnectivitySessionAfterForeground() async {
+        guard await state.isStarted else { return }
+        await ConnectivitySessionRuntime.shared.revalidateAfterForeground()
+    }
     
     func retargetUsbmuxdAddr() {
         verboseLog("[minimuxer] unsetenv(USBMUXD_SOCKET_ADDRESS)")
@@ -221,13 +231,71 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         retargetUsbmuxdAddr()
         // start our fake usbmuxd server for lockdown protocol based clients if required
         try await restartMuxerServer()
-        
-        do {
-            try await matchingPriority{
-                try await Mounter.shared.mount(docsPath: mountPath)
+
+        guard let sessionGeneration = await ConnectivitySessionRuntime.shared
+            .configure(pairingProtocol: getPairingFileType()) else {
+            await state.with { $0.status = .stopped }
+            throw MinimuxerError.pairingFile(
+                protocol: .unknown,
+                reason: "Unsupported pairing protocol"
+            )
+        }
+
+        let startupChildServicesReady = await ConnectivitySessionRuntime.shared
+            .startupChildServiceOperationsAreReady(
+                generation: sessionGeneration
+            )
+        if startupChildServicesReady {
+            do {
+                try await matchingPriority{
+                    try await Mounter.shared.mount(docsPath: mountPath)
+                }
+            } catch {
+                debugLog("[minimuxer] WARN: Initial DDI mount skipped during startup: \(error.localizedDescription)")
             }
-        } catch {
-            debugLog("[minimuxer] WARN: Initial DDI mount skipped during startup: \(error.localizedDescription)")
+        } else {
+            debugLog(
+                "[minimuxer] startup DDI mount deferred until heartbeat ready " +
+                "generation=\(sessionGeneration)"
+            )
+            let startupMountTask = Task.detached(
+                priority: .medium
+            ) { () throws -> Bool in
+                let ready = await ConnectivitySessionRuntime.shared
+                    .waitForStartupChildServiceOperations()
+                guard ready, !Task.isCancelled else {
+                    verboseLog(
+                        "[minimuxer] startup DDI mount cancelled before " +
+                        "heartbeat readiness " +
+                        "startingGeneration=\(sessionGeneration)"
+                    )
+                    return false
+                }
+
+                let readyGeneration = await ConnectivitySessionRuntime.shared
+                    .currentGeneration()
+                let readyGenerationLabel = readyGeneration.map(String.init)
+                    ?? "none"
+                debugLog(
+                    "[minimuxer] startup DDI mount proceeding after " +
+                    "heartbeat ready " +
+                    "startingGeneration=\(sessionGeneration) " +
+                    "readyGeneration=\(readyGenerationLabel)"
+                )
+                do {
+                    return try await Mounter.shared.mount(docsPath: mountPath)
+                } catch {
+                    debugLog(
+                        "[minimuxer] WARN: Deferred DDI mount skipped during " +
+                        "startup: \(error.localizedDescription)"
+                    )
+                    return false
+                }
+            }
+            await state.with {
+                $0.mountTask?.cancel()
+                $0.mountTask = startupMountTask
+            }
         }
         // mark ready!
         try await state.with{
@@ -245,6 +313,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             $0.status = .inprogress
             $0.mountTask = nil
         }
+        await ConnectivitySessionRuntime.shared.shutdown()
         MuxerService.stop()
         // mark ready!
         try await state.with{
@@ -274,6 +343,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             $0.lastDocsPath = docsPath  // record the mountPath
             $0.mountTask?.cancel()      // cancel the task
         }
+        try await requireSessionHeartbeatReadyForDDI()
         let task = Task.detached(priority: .medium) {
             try await Mounter.shared.mount(docsPath: docsPath)
         }
@@ -283,7 +353,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         return try await task.value
     }
     func isDDIMounted() async throws -> Bool {
-        try await matchingPriority{
+        try await requireSessionHeartbeatReadyForDDI()
+        return try await matchingPriority{
             try IdeviceGateway.shared.isDDIMounted()
         }
     }
@@ -362,6 +433,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     private func ensureDDIMounted() async throws {
+        try await requireSessionHeartbeatReadyForDDI()
         let isMounted = (try? await IdeviceGateway.shared.isDDIMounted()) ?? false
         if isMounted {
             return
@@ -389,12 +461,24 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     func installProvisioningProfile(profile: Data) async throws {
+        guard await ConnectivitySessionRuntime.shared
+            .childServiceOperationsAreReady() else {
+            throw MinimuxerError.profileInstall(
+                "Session heartbeat is not ready"
+            )
+        }
         try await matchingPriority{
             try IdeviceGateway.shared.installProvisioningProfile(profile: profile)
         }
     }
 
     func removeProvisioningProfile(id: String) async throws {
+        guard await ConnectivitySessionRuntime.shared
+            .childServiceOperationsAreReady() else {
+            throw MinimuxerError.profileRemove(
+                "Session heartbeat is not ready"
+            )
+        }
         try await matchingPriority{
             try IdeviceGateway.shared.removeProvisioningProfile(id: id)
         }
@@ -421,6 +505,17 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64) {
         try await matchingPriority {
             try IdeviceGateway.shared.afcGetFileInfo(bundleId: bundleId, path: path)
+        }
+    }
+
+    private func requireSessionHeartbeatReadyForDDI() async throws {
+        guard await ConnectivitySessionRuntime.shared
+            .childServiceOperationsAreReady() else {
+            let activeProtocol = getPairingFileType()
+            throw MinimuxerError.mount(
+                protocol: activeProtocol,
+                reason: "Session heartbeat is not ready"
+            )
         }
     }
 }

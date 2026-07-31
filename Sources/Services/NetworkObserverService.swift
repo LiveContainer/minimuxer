@@ -81,17 +81,39 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
             if let peer = peerIP {
                 verboseLog("[minimuxer] [net] update tunnel peer IP with discovered peer on the vpn iface")
-                await TunnelPeer.shared.update(peer)
-                MuxerService.notifyDeviceAttached(tunnelPeerIp: peer)
+                await applyTunnelPeer(peer)
             } else {
                 verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                await TunnelPeer.shared.clear()
-                MuxerService.notifyDeviceDetached()
+                await applyTunnelPeer(nil)
             }
         } else {
             verboseLog("[minimuxer] [net] no SideVPN endpoint detected")
+            await applyTunnelPeer(nil)
+        }
+    }
+
+    private func applyTunnelPeer(_ peer: String?) async {
+        let currentPeer = await TunnelPeer.shared.currentIP
+        let changed = currentPeer != peer
+
+        if changed {
+            // Stop the old session heartbeat before changing the endpoint or
+            // releasing Remote Pairing adapter/handshake state.
+            await ConnectivitySessionRuntime.shared.tunnelPeerWillChange()
+        }
+
+        if let peer {
+            await TunnelPeer.shared.update(peer)
+            MuxerService.notifyDeviceAttached(tunnelPeerIp: peer)
+        } else {
             await TunnelPeer.shared.clear()
             MuxerService.notifyDeviceDetached()
+        }
+
+        if changed {
+            await ConnectivitySessionRuntime.shared.tunnelPeerDidChange(
+                isAvailable: peer != nil
+            )
         }
     }
     
